@@ -1,10 +1,8 @@
 #!/usr/bin/env bash
 # mlx - mlx_lm.server staging script (bash port of llm / llama-server).
 # config.txt, -a arguments and thinking.txt hold mlx_lm.server flags
-# (ref_dir/model_dir substitutions still expanded). Common llama-server
-# flags found there are translated or dropped with a notice - see
-# translate_config() below. Everything (MCP proxy included) lives in
-# this one file; there are no helper scripts.
+# (ref_dir/model_dir substitutions still expanded). Everything (MCP
+# proxy included) lives in this one file; there are no helper scripts.
 
 set -e # exit on command error
 
@@ -15,7 +13,6 @@ fi
 
 # default ref_dir (mlx equivalent of llm's /usr/local/llm)
 ref_dir="/usr/local/mlx"
-mmproj="none"
 
 # relative to ref_dir
 thinking_file="thinking.txt"
@@ -25,20 +22,11 @@ thinking_enabled=0
 skip_to_mcp=0
 ref_mcp="mcp-server-config.json"
 mcp_enabled=0
-mcp=""
 mcp_fp=""
 mcp_port="8034"
-ref_builtin="builtin-server-config.json"
-builtin=""
-builtin_fp=""
 
 # additional configs
 add_configs=""
-settings_fp="settings.json"
-settings="enabled"
-
-# used only when ref_dir has no default-config.txt (standalone fallback)
-builtin_default_config="--host 127.0.0.1 --port 8080 --temp 0.0 --top-p 1.0 --top-k 0 --min-p 0.0 --max-tokens 512"
 
 # Prompt and return 0 only on y/Y (bash equivalent of zsh `read -q`).
 confirm_yes() {
@@ -122,35 +110,20 @@ start_mcp_proxy() {
 	echo -e "\n\n\n"
 }
 
-# Resolve $ref_mcp / $ref_builtin (first case-insensitive match) into
-# the scalar globals $mcp_fp / $builtin_fp ("" when absent).
+# Resolve $ref_mcp (first case-insensitive match) into
+# the scalar global $mcp_fp ("" when absent).
 load_mcp_configs() {
 	mcp_fp=""
-	builtin_fp=""
 	if [[ -d "$ref_dir" ]]; then
 		mcp_fp=$(find "$ref_dir" -maxdepth 1 -type f -iname "$ref_mcp" -print 2>/dev/null | head -n 1)
-		builtin_fp=$(find "$ref_dir" -maxdepth 1 -type f -iname "$ref_builtin" -print 2>/dev/null | head -n 1)
 	fi
 }
 
-# Split the $config string into the global array $config_args (bash
-# equivalent of zsh ${(z)config}: quotes respected, no globbing),
-# translating llama-server flags to mlx_lm.server equivalents:
-#   --temp/--top-p/--top-k/--min-p/--host/--port/...  passed through
-#   --chat-template-file F   -> --chat-template "<contents of F>"
-#   --cache-type-k/v q8_0|q4_0 -> --kv-bits 8|4 (once)
-#   --model-draft F          -> --draft-model F
-#   --spec-draft-n-max N     -> --num-draft-tokens N
-#   --reasoning on|off       -> --chat-template-args '{"enable_thinking":...}'
-#   llama-only flags (-c/-ngl/-fa/--jinja/--no-warmup/--tools/--mmproj/
-#   --ui-config-file/penalties/...) dropped and recorded in $dropped_flags
-# Unknown flags (incl. newer mlx_lm.server ones) pass through untouched,
-# so config.txt can use any native mlx_lm.server argument directly.
 translate_config() {
-	local tok="" val="" tmpl_content="" think_val="" kv_bits_added=0
+	local tok="" val="" tmpl_content=""
 	config_args=()
-	dropped_flags=""
-	set -f # no globbing while splitting, as in zsh
+	chat_template_file=""
+	set -f
 	local config_parse
 	config_parse=$(printf "%s" "$config" | tr '\n\r\t' '   ')
 	if ! eval "set -- $config_parse"; then
@@ -163,92 +136,31 @@ translate_config() {
 		tok="$1"
 		shift
 		case "$tok" in
-			--reasoning=*)
-				val="${tok#*=}"
-				case "$val" in
-					off|false|no|0) think_val="false" ;;
-					*) think_val="true" ;;
-				esac
-				config_args[${#config_args[@]}]="--chat-template-args"
-				config_args[${#config_args[@]}]="{\"enable_thinking\":$think_val}"
-				;;
-			--reasoning)
-				val="on"
-				if [[ $# -gt 0 ]]; then val="$1"; shift; fi
-				case "$val" in
-					off|false|no|0) think_val="false" ;;
-					*) think_val="true" ;;
-				esac
-				config_args[${#config_args[@]}]="--chat-template-args"
-				config_args[${#config_args[@]}]="{\"enable_thinking\":$think_val}"
-				;;
-			--cache-type-k=*|--cache-type-v=*)
-				val="${tok#*=}"
-				case "$val" in
-					q8_0) if [[ $kv_bits_added -eq 0 ]]; then config_args[${#config_args[@]}]="--kv-bits"; config_args[${#config_args[@]}]="8"; kv_bits_added=1; fi ;;
-					q4_0) if [[ $kv_bits_added -eq 0 ]]; then config_args[${#config_args[@]}]="--kv-bits"; config_args[${#config_args[@]}]="4"; kv_bits_added=1; fi ;;
-					*) dropped_flags="$dropped_flags ${tok%%=*}" ;;
-				esac
-				;;
-			--cache-type-k|--cache-type-v)
-				val=""
-				if [[ $# -gt 0 ]]; then val="$1"; shift; fi
-				case "$val" in
-					q8_0) if [[ $kv_bits_added -eq 0 ]]; then config_args[${#config_args[@]}]="--kv-bits"; config_args[${#config_args[@]}]="8"; kv_bits_added=1; fi ;;
-					q4_0) if [[ $kv_bits_added -eq 0 ]]; then config_args[${#config_args[@]}]="--kv-bits"; config_args[${#config_args[@]}]="4"; kv_bits_added=1; fi ;;
-					*) dropped_flags="$dropped_flags $tok" ;;
-				esac
-				;;
 			--chat-template-file=*)
 				val="${tok#*=}"
-				if [[ -n "$val" && -f "$val" ]]; then
+				if [[ -n "$val" && -s "$val" ]]; then
 					tmpl_content=$(cat "$val")
+					chat_template_file="$val"
 					config_args[${#config_args[@]}]="--chat-template"
 					config_args[${#config_args[@]}]="$tmpl_content"
 				else
-					dropped_flags="$dropped_flags ${tok%%=*}"
+					echo "Error: Cannot find $val. Continuing without chat template..." >&2
 				fi
 				;;
 			--chat-template-file)
 				val=""
-				if [[ $# -gt 0 ]]; then val="$1"; shift; fi
-				if [[ -n "$val" && -f "$val" ]]; then
+				if [[ $# -gt 0 && "$1" != --* ]]; then
+					val="$1"
+					shift
+				fi
+				if [[ -n "$val" && -s "$val" ]]; then
 					tmpl_content=$(cat "$val")
+					chat_template_file="$val"
 					config_args[${#config_args[@]}]="--chat-template"
 					config_args[${#config_args[@]}]="$tmpl_content"
 				else
-					dropped_flags="$dropped_flags $tok"
+					echo "Error: Cannot find $val. Continuing without chat template..." >&2
 				fi
-				;;
-			--model-draft=*)
-				config_args[${#config_args[@]}]="--draft-model"
-				config_args[${#config_args[@]}]="${tok#*=}"
-				;;
-			--model-draft)
-				config_args[${#config_args[@]}]="--draft-model"
-				if [[ $# -gt 0 ]]; then config_args[${#config_args[@]}]="$1"; shift; fi
-				;;
-			--spec-draft-n-max=*)
-				config_args[${#config_args[@]}]="--num-draft-tokens"
-				config_args[${#config_args[@]}]="${tok#*=}"
-				;;
-			--spec-draft-n-max)
-				config_args[${#config_args[@]}]="--num-draft-tokens"
-				if [[ $# -gt 0 ]]; then config_args[${#config_args[@]}]="$1"; shift; fi
-				;;
-			-c|--ctx-size|--context-size|-ngl|--n-gpu-layers|--gpu-layers|-fa|--flash-attn|--repeat-penalty|--presence-penalty|--frequency-penalty|--spec-type|--spec-draft-ngl|--ngld|--reasoning-budget|--reasoning-budget-message|--ui-config-file|--tools|--mmproj|--samplers)
-				dropped_flags="$dropped_flags $tok"
-				if [[ $# -gt 0 ]]; then shift; fi
-				;;
-			--ctx-size=*|--context-size=*|--n-gpu-layers=*|--gpu-layers=*|--flash-attn=*|--repeat-penalty=*|--presence-penalty=*|--frequency-penalty=*|--spec-type=*|--spec-draft-ngl=*|--ngld=*|--reasoning-budget=*|--reasoning-budget-message=*|--ui-config-file=*|--tools=*|--mmproj=*|--samplers=*)
-				dropped_flags="$dropped_flags ${tok%%=*}"
-				;;
-			--jinja|--no-warmup|--webui-mcp-proxy)
-				dropped_flags="$dropped_flags $tok"
-				;;
-			--model|--adapter-path|--host|--port|--allowed-origins|--draft-model|--num-draft-tokens|--log-level|--chat-template|--temp|--top-p|--top-k|--min-p|--max-tokens|--chat-template-args|--decode-concurrency|--prompt-concurrency|--prefill-step-size|--prompt-cache-size|--prompt-cache-bytes|--kv-bits|--kv-group-size|--quantized-kv-start)
-				config_args[${#config_args[@]}]="$tok"
-				if [[ $# -gt 0 ]]; then config_args[${#config_args[@]}]="$1"; shift; fi
 				;;
 			*)
 				config_args[${#config_args[@]}]="$tok"
@@ -257,38 +169,35 @@ translate_config() {
 	done
 }
 
-while getopts ":hvdr:c:o:isp:ta:em" opt; do
+while getopts ":hvdr:c:o:sp:ta:m" opt; do
 	case "$opt" in
 		h)
-			echo "Usage: mlx [-h | -v | -d | -r | -c | -o | -i | -s | -p | -t | -a | -e | -m] [model dir]"
+			echo "Usage: mlx [-h | -v | -d | -r | -c | -o | -s | -p | -t | -a | -m] [model dir]"
 			echo "    -h -> prints help"
 			echo "    -v -> prints version"
 			echo "    -d -> prints reference directory"
 			echo "    -r [dir] -> temporarily set reference directory"
 			echo "    -c [dir] -> prints the config (input an invalid dir for default)"
 			echo "    -o [dir] -> override/add default config file to ref_dir/dir"
-			echo "    -i -> enable mmproj (will continue if mmproj* not present)"
 			echo "    -s -> enable MCP servers defined in ref_mcp (via mcp-proxy)"
 			echo "    -p [port] -> change MCP proxy port"
 			echo "    -t -> force enable thinking using info inside thinking.txt"
 			echo "    -a [configs] -> append configs as parameters"
-			echo "    -e -> use default mlx_lm.server settings instead of settings.json"
 			echo "    -m -> start MCP servers without launching mlx_lm.server"
 
 			echo ""
 
 			echo "Models are directories inside $ref_dir"
-			echo "    - Should contain MLX model weights (.safetensors and config.json), tokenizer files, config.txt, and (opt) mmproj*"
+			echo "    - Should contain MLX model weights (.safetensors and config.json), tokenizer files, and config.txt"
 			echo "    - Or pass a local model path, or a Hugging Face repo id (org/model)"
 			echo "    - config.txt holds mlx_lm.server flags; ref_dir and model_dir tokens are expanded"
-			echo "    - Common llama-server flags are translated (e.g. --cache-type-k q8_0 -> --kv-bits 8, --chat-template-file F -> --chat-template); llama-only flags are dropped with a notice"
-			echo "    - Example default config: $builtin_default_config"
+			echo "    - --chat-template-file <path> in config.txt is translated to --chat-template with the file's contents"
 
 			echo ""
 
 			echo "Available models:"
 			if [[ -d "$ref_dir" ]]; then
-				find "$ref_dir" -mindepth 1 -maxdepth 1 -type d ! -name "templates"
+				find "$ref_dir" -mindepth 1 -maxdepth 1 -type d ! -name templates
 			else
 				echo "(none - reference directory not found: $ref_dir)"
 			fi
@@ -296,7 +205,7 @@ while getopts ":hvdr:c:o:isp:ta:em" opt; do
 			;;
 		v)
 			echo "Copyright (c) 2026 brandonfglx and licensed under the MIT license"
-			echo "mlx (mlx_lm.server staging script) v1.0.0"
+			echo "mlx (mlx_lm.server staging script) v1.0.1"
 			echo -e "\nRunning mlx_lm.server version:"
 			print_server_version
 			exit 0
@@ -315,26 +224,17 @@ while getopts ":hvdr:c:o:isp:ta:em" opt; do
 			elif [[ -f "$ref_dir/default-config.txt" ]]; then
 				echo "Default config:"
 				cat "$ref_dir/default-config.txt"
-			elif [[ -f "$ref_dir/default_config.txt" ]]; then
-				echo "Default config:"
-				cat "$ref_dir/default_config.txt"
 			else
-				echo "Default config:"
-				echo "$builtin_default_config"
+				echo "ERROR: No config found."
+				exit 1
 			fi
 
 			exit 0
 			;;
 		o)
-			# llm checked default_config.txt here while -c used
-			# default-config.txt; accept the dash name (the real
-			# file) first, then the underscore variant, then the
-			# built-in fallback above.
 			default_cfg=""
 			if [[ -f "$ref_dir/default-config.txt" ]]; then
 				default_cfg="$ref_dir/default-config.txt"
-			elif [[ -f "$ref_dir/default_config.txt" ]]; then
-				default_cfg="$ref_dir/default_config.txt"
 			fi
 
 			target_cfg="$ref_dir/$OPTARG/config.txt"
@@ -351,13 +251,10 @@ while getopts ":hvdr:c:o:isp:ta:em" opt; do
 				cat "$default_cfg" > "$target_cfg"
 				echo "Successfully written config file: $default_cfg -> $target_cfg"
 			else
-				printf "%s\n" "$builtin_default_config" > "$target_cfg"
-				echo "Successfully written config file: built-in default config -> $target_cfg"
+				echo "ERROR: No default config found." >&2
+				exit 1
 			fi
 			exit 0
-			;;
-		i)
-			mmproj="process"
 			;;
 		s)
 			mcp_enabled=1
@@ -370,9 +267,6 @@ while getopts ":hvdr:c:o:isp:ta:em" opt; do
 			;;
 		a)
 			add_configs="$OPTARG"
-			;;
-		e)
-			settings=""
 			;;
 		m)
 			skip_to_mcp=1
@@ -394,13 +288,6 @@ if [[ $skip_to_mcp -ne 0 ]]; then
 	if [[ -z "$mcp_fp" ]]; then
 		echo "Error: Cannot find $ref_mcp in $ref_dir. Exiting without MCP servers..." >&2
 		exit 1
-	fi
-
-	if [[ -z "$builtin_fp" ]]; then
-		echo "Error: Cannot find $ref_builtin in $ref_dir. Continuing without builtin servers..." >&2
-		builtin="none"
-	else
-		builtin=$(cat "$builtin_fp" | tr -d '\n\r')
 	fi
 
 	start_mcp_proxy
@@ -449,21 +336,8 @@ if [[ -n "$model_local_dir" ]]; then
 	weights_file=$(find "$model_local_dir" -maxdepth 1 -type f -iname "*.safetensors" -print 2>/dev/null | head -n 1)
 	if [[ -z "$weights_file" || ! -f "$model_local_dir/config.json" ]]; then
 		echo "Error: No MLX model weights (.safetensors and config.json) found in $model_local_dir" >&2
-		echo "Tip: GGUF models are for llama-server; use an MLX (safetensors) model directory or a Hugging Face repo id" >&2
 		exit 1
 	fi
-fi
-
-# settings.json is a llama-server webui file; mlx_lm.server has no
-# --ui-config-file option, so it is reported and otherwise ignored.
-if [[ -n "$settings" ]]; then
-	if [[ -f "$ref_dir/$settings_fp" ]]; then
-		echo "INFO: Found $ref_dir/$settings_fp, but mlx_lm.server has no --ui-config-file option. Continuing with default settings..."
-	else
-		echo "Error: Cannot find $ref_dir/$settings_fp. Continuing with default settings..." >&2
-	fi
-else
-	echo "INFO: Running with default mlx_lm.server settings."
 fi
 
 # apply config and replace ref vars
@@ -487,25 +361,7 @@ if [[ -n "$add_configs" ]]; then
 	config="$config $add_configs"
 fi
 
-# enable mmproj: MLX vision models carry their vision weights in the
-# model directory itself, so there is no --mmproj flag to pass; this
-# only reports what was found, exactly as llm continued without it.
-if [[ "$mmproj" == "process" ]]; then
-	mmproj_found=""
-	if [[ -n "$model_local_dir" ]]; then
-		mmproj_found=$(find "$model_local_dir" -maxdepth 1 -type f -iname "mmproj*" -print 2>/dev/null | head -n 1)
-	fi
-
-	if [[ -z "$mmproj_found" ]]; then
-		echo "Error: Cannot find mmproj* file in $model_file. Continuing without vision..." >&2
-		mmproj="none"
-	else
-		mmproj="$mmproj_found"
-		echo "INFO: Found mmproj file: $mmproj. MLX vision weights are loaded from the model directory; no --mmproj flag is passed."
-	fi
-fi
-
-# enable mcp servers and builtin configs (proxy is started below,
+# enable mcp servers (proxy is started below,
 # just before launch, as in llm; the flags themselves have no
 # mlx_lm.server equivalent and are not passed to the server)
 if [[ $mcp_enabled -ne 0 ]]; then
@@ -516,19 +372,9 @@ if [[ $mcp_enabled -ne 0 ]]; then
 	else
 		echo "INFO: MCP servers will be started via mcp-proxy before launch."
 	fi
-
-	if [[ -z "$builtin_fp" ]]; then
-		echo "Error: Cannot find $ref_builtin in $ref_dir. Continuing without builtin servers..." >&2
-		builtin="none"
-	else
-		builtin=$(cat "$builtin_fp" | tr -d '\n\r')
-		echo "INFO: Builtin tools ($builtin) requested, but mlx_lm.server has no --tools option. Continuing without builtin servers..."
-	fi
 fi
 
-# enable thinking (contents are flags appended to the config, so a
-# legacy "--reasoning on --reasoning-budget ..." file is translated
-# by translate_config() just like one in config.txt)
+# enable thinking (contents are flags appended to the config)
 if [[ $thinking_enabled -ne 0 ]]; then
 	if [[ -f "$ref_dir/$thinking_file" ]]; then
 		config="$config $(cat "$ref_dir/$thinking_file")"
@@ -537,14 +383,13 @@ if [[ $thinking_enabled -ne 0 ]]; then
 	fi
 fi
 
-# translate llama-server flags in the assembled config to mlx_lm.server flags
 translate_config
-if [[ -n "$dropped_flags" ]]; then
-	echo "INFO: Ignored llama-server-only option(s) for mlx_lm.server:$dropped_flags"
-fi
 
 echo "Model file: $model_file"
-echo "mmproj: $mmproj; mcp_enabled: $mcp_enabled; mcp_port: $mcp_port; builtin: $builtin"
+if [[ -n "$chat_template_file" ]]; then
+	echo "chat_template_file: $chat_template_file"
+fi
+echo "mcp_enabled: $mcp_enabled; mcp_port: $mcp_port"
 echo ""
 
 # print mcp config
@@ -556,7 +401,20 @@ fi
 
 echo "Config: $config"
 echo ""
-echo "Running: mlx_lm.server --model $model_file ${config_args[*]}"
+display_args=()
+skip_chat_template=0
+for arg in "${config_args[@]}"; do
+	if [[ $skip_chat_template -eq 1 ]]; then
+		skip_chat_template=0
+		continue
+	fi
+	if [[ "$arg" == "--chat-template" ]]; then
+		skip_chat_template=1
+		continue
+	fi
+	display_args[${#display_args[@]}]="$arg"
+done
+echo "Running: mlx_lm.server --model $model_file ${display_args[*]}"
 
 echo ""
 
